@@ -1,0 +1,10 @@
+# never publish dumps or logs: stock firmware, immobiliser data, VIN
+*.bin
+Backups/
+log_*.txt
+
+# build output
+*.exe
+*.pdb
+bin/
+obj/

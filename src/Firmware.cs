@@ -1,0 +1,336 @@
+// The needle sweep, the programs loaded into RAM, and the known flash states.
+// Cluster 8D0920900M M73 D56, MC68HC912DG128A microcontroller (8 pages of 16 KB, page 0 seen at 8000-BFFF).
+using System;
+using System.Collections.Generic;
+
+static class Firmware
+{
+    // ------------------------------------------------------------------ free area in page 0: AC40-ADFF
+    const int ZoneAddr = 0xAC40, ZoneLen = 0x1C0;
+    const int Orig = 0xAC54;            // stock firmware function, copied into the area
+    const int Count = 0x0C98;           // RAM byte the firmware never uses: position in the sweep
+    const int MaxProg = 702;            // largest program ever loaded into a real cluster
+
+    // Rev counter target, one value per frame (32 ms, 1 unit = 1.882 rpm). The curve was fitted from video
+    // so that the rev counter follows the speedometer needle, which is more heavily damped.
+    static readonly int[] Rpm = {
+        164, 278, 403, 535, 642, 750, 861, 972, 1083, 1196, 1308, 1420, 1533, 1646, 1759, 1873, 1989, 2103, 2213, 2326, 2451, 2567, 2665,
+        2744, 2806, 2849, 2885, 2915, 2938, 2950, 2955, 2965, 2990, 2990, 2945, 2870, 2776, 2676, 2572, 2464, 2353, 2242, 2129, 2016, 1903,
+        1790, 1677, 1563, 1451, 1338, 1226, 1111, 997, 890, 778, 655, 541, 422, 324, 247, 188, 142, 108, 81, 61, 46, 34 };
+    const int Speed = 2900, SpeedFrames = 35;   // speed: step to about 260 km/h for 35 frames
+
+    // Called once per frame, just before the needle positions are sent to the second microcontroller.
+    static byte[] FastSweep()
+    {
+        Asm a = new Asm(0xAD00);
+        a.W(0xF6, 0x0B72).Bne("out");                       // output test running: leave it alone
+        a.W(0xF7, 0x0273).Beq("arm");                       // ignition off: arm
+        a.W(0xF6, Count).Beq("out").B(0xC1, Rpm.Length).Bhi("kill");
+        a.W(0xFC, 0x01FB).Bne("kill");                      // engine running: stop at once
+        a.W(0xFC, 0x0708).Bne("kill");                      // car moving: stop at once
+        a.W(0xF6, Count).B(0xC1, SpeedFrames).Bhi("rpm");
+        a.Movw(Speed, 0x068F);
+        a.Def("rpm").Abs("table", 0xCE).B(0x87, 0x59, 0x1A, 0xE6, 0xEC, 0x00).W(0x7C, 0x0691);   // rpm = table[position]
+        a.W(0x72, Count);
+        a.Def("out").W(0x06, Orig);
+        a.Def("arm").B(0xC6, 1).W(0x7B, Count).W(0x06, Orig);
+        a.Def("kill").W(0x79, Count).W(0x06, Orig);
+        if ((a.Count & 1) != 0) a.B(0xFF);
+        a.Def("table", a.Here - 2);
+        foreach (int v in Rpm) a.B(v >> 8, v);
+        return a.Done();
+    }
+
+    // First version of the sweep, slow. Never called; kept so that every installation ends up with
+    // exactly the same flash content, hence the same checksum.
+    static byte[] SlowSweep()
+    {
+        const int n = 97, last = 0x0C99;
+        Asm a = new Asm(0xACC0);
+        a.W(0xF6, 0x0B72).Bne("out");
+        a.W(0xF7, 0x0273).Beq("arm");
+        a.W(0xB6, Count).Beq("out").B(0x81, n).Bhi("kill");
+        a.W(0xB6, 0x0B8B).W(0xB1, last).Beq("keep").W(0x7A, last).W(0x73, Count);
+        a.Def("keep").B(0xC6, 1).W(0x7B, 0x0694).Def("out").W(0x06, Orig);
+        a.Def("arm").B(0x86, n).W(0x7A, Count).W(0x06, Orig);
+        a.Def("kill").W(0x79, Count).W(0x06, Orig);
+        return a.Done();
+    }
+
+    // The whole area as it looks once installed. FF = byte left blank.
+    // The firmware call (page 4, 9D80) points to AC46 (stock), then AC44 (sweep), then AC40 (disabled):
+    // each step clears a single bit, and both the old and the new address are valid entry points.
+    static byte[] Zone()
+    {
+        byte[] z = new byte[ZoneLen];
+        for (int i = 0; i < z.Length; i++) z[i] = 0xFF;
+        Put(z, 0xAC40, 0x20, 0x12);                                         // bra AC54 (stock)
+        Put(z, 0xAC44, 0x20, 0x3E);                                         // bra AC84
+        Asm d = new Asm(0xAC46);                                            // dispatcher: jump to the first non-zero address
+        d.W(0xCE, 0xAC80).Def("l").B(0xED, 0x31).Beq("l").B(0x8D, 0xFF, 0xFF).Beq("orig").B(0x05, 0x40);
+        d.Def("orig").B(0xED, 0x83, 0x18, 0x09, 0x40, 0x04, 0x93, 0x0A);    // ldy 3,s ; movb $0493,0,y ; rtc
+        Put(z, 0xAC46, d.Done());
+        Put(z, 0xAC80, 0x00, 0x00);                                         // first version: removed
+        Put(z, 0xAC84, 0xCE, 0xAC, 0x90, 0x06, 0xAC, 0x49);                 // same dispatcher, table at AC90
+        Put(z, 0xAC90, 0xAD, 0x00);
+        Put(z, 0xACC0, SlowSweep());
+        z[0xACF7 - ZoneAddr] = 0xFD;                                        // rehearsal byte
+        Put(z, 0xAD00, FastSweep());
+        return z;
+    }
+    static void Put(byte[] z, int addr, params byte[] b) { b.CopyTo(z, addr - ZoneAddr); }
+
+    // ------------------------------------------------------------------ RAM programs
+    const int Cop = 0x2017, Sr = 0x20CC, Dr = 0x20CF, Page = 0x20FF, FeeCtl = 0x20F7, Eeprom = 0x3800;
+
+    class Run
+    {
+        public int Addr; public byte[] Data;
+        public Run(int a, byte[] z, int n) { Addr = a; Data = new byte[n]; Array.Copy(z, a - ZoneAddr, Data, 0, n); }
+    }
+
+    static void Feed(Asm a) { a.Movb(0x55, Cop).Movb(0xAA, Cop); }
+    // interrupts masked, serial port transmitting at 9600 baud
+    static void Header(Asm a) { a.B(0x14, 0x50, 0xC7, 0x7B, 0x20, 0xC8, 0xC6, 0x34, 0x7B, 0x20, 0xC9, 0xC6, 8, 0x7B, 0x20, 0xCB, 0x87, 0xC7); }
+    static void Send(Asm a, int from, int to) { a.W(0xCE, from).W(0xCD, to).Jsr("range"); }
+    static void SendMagic(Asm a) { a.Abs("magic", 0xCE).Abs("magic_end", 0xCD).Jsr("range"); }
+    static void Reboot(Asm a) { a.B(0xCC, 0x11, 0x11).W(0x7B, Cop).W(0x7A, Cop).Def("stop").Bra("stop"); }   // through the watchdog
+    static void SendSum(Asm a, int sum, int tmp) { a.W(0xFC, sum).W(0x7C, tmp); Send(a, tmp, tmp + 2); }
+
+    // sends [X, Y[ and accumulates the checksum
+    static void Range(Asm a, int sum, int end)
+    {
+        a.Def("range").W(0x7D, end);
+        a.Def("rl").W(0xBE, end).Beq("rx").B(0xE6, 0x30).W(0xF7, Sr).W(0x7B, Dr).B(0x87).W(0xF3, sum).W(0x7C, sum);
+        a.Def("tx"); Feed(a); a.W(0x1F, Sr).Rel("tx", 0x40).Bra("rl");
+        a.Def("rx").B(0x3D);
+    }
+    static void Magic(Asm a, string m) { a.Def("magic"); foreach (char c in m) a.B(c); a.Def("magic_end"); }
+
+    // CRC-16/CCITT of each of the 8 flash pages
+    static void SendCrcs(Asm a, int pg, int crc)
+    {
+        a.W(0x79, pg).Def("page").W(0xF6, pg).W(0x7B, Page).B(0xCC, 0xFF, 0xFF, 0xCE, 0x80, 0x00).Def("byte"); Feed(a);
+        a.B(0xA8, 0x30, 0xCD, 0, 8);
+        a.Def("bit").B(0x59).Bcc("nx").B(0x88, 0x10, 0xC8, 0x21).Def("nx").Rel("bit", 0x04, 0x36).B(0x8E, 0xC0, 0x00).Bne("byte");
+        a.W(0x7C, crc); Send(a, crc, crc + 2);
+        a.W(0x72, pg).W(0xF6, pg).B(0xC1, 8).Bcs("page");
+    }
+
+    // Read only: registers, CRC of the 8 pages, EEPROM.
+    static byte[] BuildCheck()
+    {
+        const int sum = 0x0700;
+        Asm a = new Asm(0x0400);
+        Header(a); a.W(0x7C, sum); SendMagic(a);
+        Send(a, 0x2010, 0x2017); Send(a, 0x20EE, 0x20F4);
+        foreach (int p in new int[] { 0, 4 }) { a.B(0xC6, p).W(0x7B, Page); Send(a, 0x20F4, 0x20F8); }
+        SendCrcs(a, sum + 2, sum + 4);
+        a.B(0xC6, 0).W(0x7B, Page); Send(a, 0xAC40, 0xACC0);
+        a.B(0xC6, 4).W(0x7B, Page); Send(a, 0x9D40, 0x9DC0);
+        Send(a, Eeprom, 0x4000); SendSum(a, sum, sum + 4); Reboot(a); Range(a, sum, sum + 6); Magic(a, "A4P1");
+        return a.Done();
+    }
+
+    // Read only: the 128 KB of flash.
+    static byte[] BuildDump()
+    {
+        const int sum = 0x0700, pg = 0x0702;
+        Asm a = new Asm(0x0400);
+        Header(a); a.W(0x7C, sum); SendMagic(a); a.W(0x79, pg);
+        a.Def("p").W(0xF6, pg).W(0x7B, Page); Send(a, 0x8000, 0xC000);
+        a.W(0x72, pg).W(0xF6, pg).B(0xC1, 8).Bcs("p");
+        SendSum(a, sum, 0x0708); Reboot(a); Range(a, sum, 0x0706); Magic(a, "A4D1");
+        return a.Done();
+    }
+
+    const int Sum = 0x0800, St = 0x0802, Tm = 0x0804, T0 = 0x0806, Cr = 0x0808, Pg = 0x080A, PEnd = 0x080C, DEnd = 0x080E, Buf = 0x0900;
+
+    // checks done before any write: program intact, right chip, flash idle
+    static void Guards(Asm a, int page)
+    {
+        Header(a); a.W(0x7C, Sum).W(0x7C, Tm).W(0x79, St).B(0xCE, 4, 0);
+        a.Def("ck"); Feed(a); a.B(0xE6, 0x30, 0x87).W(0xF3, Sum).W(0x7C, Sum).Abs("END", 0x8E).Bne("ck");
+        a.Abs("CKS", 0xBC).Beq("a1").Bset(St, 0x01);
+        a.Def("a1").B(0x87, 0xC7).W(0x7C, Sum);
+        a.B(0xFC, 0x20, 0xEE, 0x8C, 0, 0x8C).Beq("a2").Bset(St, 0x02);
+        a.Def("a2").Movb(page, Page).B(0xF6, 0x20, 0xF4, 0xFA, 0x20, 0xF7).Beq("a3").Bset(St, 0x04);
+        a.Def("a3");
+    }
+    // timed rehearsal into RAM: the write only happens if each word takes 30 to 40 us
+    static void Rehearsal(Asm a)
+    {
+        a.B(0xCE, 4, 0).W(0xCD, Buf).B(0xCC, 4, 0x40).W(0x7C, DEnd);
+        a.B(0xFC, 0x20, 0x84).W(0x7C, T0).Jsr("burst").B(0xFC, 0x20, 0x84).W(0xB3, T0).W(0x7C, Tm);
+        a.W(0x8C, 8200).Bcs("bad").W(0x8C, 9600).Bls("a4").Def("bad").Bset(St, 0x10);
+        a.Def("a4").W(0xF6, St);
+    }
+    static void Burst(Asm a) { a.Def("burst").B(0xEC, 0x31, 0x6C, 0x71); Feed(a); a.Delay(85).W(0xBE, DEnd).Bne("burst").B(0x3D); }
+    static void ReportHead(Asm a) { a.Def("report"); SendMagic(a); Send(a, St, St + 1); Send(a, Tm, Tm + 2); SendCrcs(a, Pg, Cr); }
+    static byte[] Seal(Asm a)       // checksum of the program itself
+    {
+        a.Def("END").Def("CKS").B(0, 0);
+        byte[] c = a.Done();
+        int s = 0; for (int i = 0; i < c.Length - 2; i++) s += c[i];
+        c[c.Length - 2] = (byte)(s >> 8); c[c.Length - 1] = (byte)s;
+        return c;
+    }
+
+    // Writes blank ranges of page 0. Never erases anything.
+    static byte[] BuildZone(List<Run> runs)
+    {
+        Asm a = new Asm(0x0400);
+        Guards(a, 0);
+        foreach (Run r in runs) a.W(0xCC, r.Addr + r.Data.Length).W(0x7C, DEnd).W(0xCE, r.Addr).Jsr("blank");
+        Rehearsal(a);
+        a.Beq("go").Abs("report", 0x06).Def("go").Bset(St, 0x40);
+        for (int i = 0; i < runs.Count; i++)
+        {
+            if (i == 0) a.Abs("DATA", 0xCE);
+            a.Abs("E" + i, 0xCC).W(0x7C, DEnd).W(0xCD, runs[i].Addr).Jsr("prog");
+        }
+        ReportHead(a);
+        a.Movb(0, Page); Send(a, ZoneAddr, ZoneAddr + ZoneLen); SendSum(a, Sum, Cr); Reboot(a);
+        a.Def("blank"); Feed(a); a.B(0xEC, 0x31, 0x8C, 0xFF, 0xFF).Beq("b1").Bset(St, 0x08).Def("b1").W(0xBE, DEnd).Bne("blank").B(0x3D);
+        a.Def("prog"); Feed(a);
+        a.Movb(1, FeeCtl).B(0xCC, 0xFF, 0xFF, 0x6C, 0x40).Delay(40).Movb(9, FeeCtl).Delay(24).Jsr("burst");
+        a.Movb(8, FeeCtl).Delay(24).Movb(0, FeeCtl).Delay(16); Feed(a); a.B(0x3D);
+        Burst(a); Range(a, Sum, PEnd); Magic(a, "A4Z1");
+        if ((a.Count & 1) != 0) a.B(0xA7);
+        a.Def("DATA");
+        for (int i = 0; i < runs.Count; i++) a.Bytes(runs[i].Data).Def("E" + i);
+        return Seal(a);
+    }
+
+    // Programs a single word that is already written, only turning 1 bits into 0.
+    static byte[] BuildWord(int page, int addr, int old, int data)
+    {
+        int row = addr & ~63;
+        Asm a = new Asm(0x0400);
+        Guards(a, page);
+        a.W(0xFC, addr).W(0x8C, old).Beq("a5").Bset(St, 0x08).Def("a5");
+        Rehearsal(a);
+        a.Bne("report").Bset(St, 0x40);
+        a.Abs("DATA", 0xCE).Abs("END", 0xCC).W(0x7C, DEnd).W(0xCD, addr);
+        a.Movb(1, FeeCtl).B(0xCC, 0xFF, 0xFF, 0x6C, 0x40).Delay(40).Movb(9, FeeCtl).Delay(24).Jsr("burst");
+        a.Movb(8, FeeCtl).Delay(24).Movb(0, FeeCtl).Delay(16); Feed(a);
+        ReportHead(a);
+        a.Movb(page, Page); Send(a, row, row + 64); SendSum(a, Sum, Cr); Reboot(a);
+        Burst(a); Range(a, Sum, PEnd); Magic(a, "A4X1");
+        if ((a.Count & 1) != 0) a.B(0xA7);
+        a.Def("DATA").B(data >> 8, data);
+        return Seal(a);
+    }
+
+    // splits the area into ranges to write, then into programs of a reasonable size
+    static List<List<Run>> Chunks(byte[] z)
+    {
+        List<Run> all = new List<Run>();
+        for (int row = 0; row < ZoneLen; row += 64)
+        {
+            int start = -1, end = 0;
+            for (int i = 0; i < 64; i += 2)
+            {
+                if (z[row + i] == 0xFF && z[row + i + 1] == 0xFF) continue;
+                if (start >= 0 && i - end > 8) { all.Add(new Run(ZoneAddr + row + start, z, end - start)); start = -1; }
+                if (start < 0) start = i;
+                end = i + 2;
+            }
+            if (start >= 0) all.Add(new Run(ZoneAddr + row + start, z, end - start));
+        }
+        List<List<Run>> r = new List<List<Run>>();
+        List<Run> cur = new List<Run>();
+        foreach (Run q in all)
+        {
+            cur.Add(q);
+            if (BuildZone(cur).Length <= MaxProg) continue;
+            cur.RemoveAt(cur.Count - 1); r.Add(cur);
+            cur = new List<Run>(); cur.Add(q);
+        }
+        r.Add(cur);
+        return r;
+    }
+
+    // ------------------------------------------------------------------ known states
+    public class State
+    {
+        public int Crc0, Crc4, Next; public byte[] Prog; public bool Zone; public Sweep Sweep;
+        public State(int c0, int c4, int next, Sweep s) { Crc0 = c0; Crc4 = c4; Next = next; Sweep = s; }
+    }
+    public enum Sweep { None, Partial, Active, Off, Slow, Unknown }
+
+    public static readonly int[] OrigCrc = { 0x3D9A, 0x4EDB, 0x6322, 0xBA3B, 0x5AF9, 0x45BB, 0x44A7, 0xF7B4 };
+    public const int Active = 7, Off = 8;
+    public static readonly State[] States = {
+        new State(0x3D9A, 0x5AF9, 1, Sweep.None),       // 0 stock
+        new State(0x291B, 0x5AF9, 2, Sweep.Partial),    // 1
+        new State(0xA1BC, 0x5AF9, 3, Sweep.Partial),    // 2
+        new State(0x79ED, 0x5AF9, 6, Sweep.Partial),    // 3 area written
+        new State(0xBE7A, 0xE1B5, 5, Sweep.None),       // 4 first version removed
+        new State(0x36DD, 0xE1B5, 6, Sweep.Partial),    // 5
+        new State(0x79ED, 0xE1B5, 7, Sweep.Partial),    // 6 ready to switch
+        new State(0x79ED, 0xBB05, 8, Sweep.Active),     // 7 sweep active
+        new State(0x79ED, 0x0E65, -1, Sweep.Off),       // 8 disabled
+        new State(0x63B3, 0xE1B5, 4, Sweep.Slow) };     // 9 first version active
+
+    // expected CRCs of the programs generated above; verified at startup
+    static readonly int[] ProgCrc = { 0x571A, 0xA024, 0xCD1B, 0xCA7E, 0x6329, 0xBBFC, 0xCA7E, 0x1A89, 0xF230, 0x0957, 0xE1A5 };
+    public static byte[] Check, Dump;
+    static byte[] fast;
+
+    public static void Init()
+    {
+        byte[] z = Zone();
+        fast = FastSweep();
+        Check = BuildCheck(); Dump = BuildDump();
+        List<List<Run>> c = Chunks(z);
+        if (c.Count != 3) throw new InvalidOperationException("unexpected layout");
+        for (int i = 0; i < 3; i++) Set(i, BuildZone(c[i]), true);
+        Set(3, BuildWord(4, 0x9D80, 0x4602, 0xFFFD), false);
+        List<Run> r = new List<Run>(); r.Add(new Run(0xAD00, z, 64)); r.Add(new Run(0xAD40, z, 64)); Set(4, BuildZone(r), true);
+        r = new List<Run>(); r.Add(new Run(0xAD80, z, 64)); r.Add(new Run(0xADC0, z, 16)); r.Add(new Run(0xAC90, z, 2));
+        r.Add(new Run(0xAC84, z, 6)); r.Add(new Run(0xAC44, z, 2)); r.Add(new Run(0xAC40, z, 2)); Set(5, BuildZone(r), true);
+        Set(6, BuildWord(4, 0x9D80, 0x4600, 0xFDFF), false);            // AC46 -> AC44: sweep active
+        Set(7, BuildWord(4, 0x9D80, 0x4400, 0xFBFF), false);            // AC44 -> AC40: sweep disabled
+        Set(9, BuildWord(0, 0xAC80, 0xACC0, 0x0000), false);            // removes the first version
+        byte[][] all = All();
+        for (int i = 0; i < all.Length; i++)
+            if (ProgCrc.Length != all.Length || Crc(all[i], 0, all[i].Length) != ProgCrc[i]) throw new InvalidOperationException("internal program damaged");
+    }
+    static void Set(int s, byte[] p, bool zone) { States[s].Prog = p; States[s].Zone = zone; }
+    public static byte[][] All()
+    {
+        List<byte[]> l = new List<byte[]>(); l.Add(Check); l.Add(Dump);
+        foreach (State s in States) if (s.Prog != null) l.Add(s.Prog);
+        return l.ToArray();
+    }
+
+    public static int Crc(byte[] b, int o, int n)
+    {
+        int c = 0xFFFF;
+        for (int i = 0; i < n; i++)
+        {
+            c ^= b[o + i] << 8;
+            for (int k = 0; k < 8; k++) c = ((c & 0x8000) != 0 ? c << 1 ^ 0x1021 : c << 1) & 0xFFFF;
+        }
+        return c;
+    }
+    public static int Find(int[] c)
+    {
+        for (int i = 0; i < 8; i++) if (i != 0 && i != 4 && c[i] != OrigCrc[i]) return -1;
+        for (int k = 0; k < States.Length; k++) if (c[0] == States[k].Crc0 && c[4] == States[k].Crc4) return k;
+        return -1;
+    }
+    // unknown flash: look at the content itself
+    public static Sweep Guess(byte[] f)
+    {
+        int h = 4 * 0x4000 + 0x1D7E;
+        if (f[h] != 0x4A || f[h + 1] != 0xAC) return Sweep.Unknown;
+        if (f[h + 2] == 0x46 && f[h + 3] == 2) return Sweep.None;
+        if (f[h + 3] != 0) return Sweep.Unknown;
+        if (f[h + 2] == 0x40) return Sweep.Off;
+        if (f[h + 2] != 0x44) return Sweep.Unknown;
+        for (int i = 0; i < fast.Length; i++) if (f[0x2D00 + i] != fast[i]) return Sweep.Unknown;
+        return Sweep.Active;
+    }
+}
