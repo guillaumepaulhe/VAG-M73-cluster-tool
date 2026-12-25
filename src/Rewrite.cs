@@ -367,6 +367,7 @@ partial class Engine
         if (!CanRewrite(ci)) throw new Stop("Rewriting only works on a cluster whose options were installed by this tool. On any other one, use \"Write options\". Nothing was written.");
         bool guard = Firmware.GuardLevel(ci.Crc[7]) != Firmware.GuardOn;
         if (!Confirm("Prepare a rewrite of the options area?" +
+            "\n\nEXPERIMENTAL: so far this has only been done on one real cluster. You do not need it to install the options, \"Write options\" does that without erasing anything." +
             "\n\nOn after this: " + Names(options) + ". Leftovers of earlier changes are removed and all the option slots become free again." +
             "\n\nThis starts with a full backup, about 3 minutes, which only reads. You will be asked again before anything is written, and before anything is erased." +
             "\n\nAbout " + (guard ? 9 : 7) + " minutes in total. Engine off, ignition on, battery charger connected, laptop on mains power.")) throw new Cancelled();
@@ -383,6 +384,7 @@ partial class Engine
             if (guard)
             {
                 if (!Warn("Install the start-up guard?" +
+                    "\n\nEXPERIMENTAL: this tool has only installed it on a simulated cluster so far." +
                     "\n\nIt is a small routine that keeps the cluster reachable over OBD if the rewrite is interrupted. Erasing without it is not allowed." +
                     "\n\nIt changes the start address of the cluster, for good. If this write fails, the cluster will not start any more and only BDM can bring it back." +
                     "\n\nThe backup is saved. Do not touch the ignition, the cable or the battery.", "Install guard")) throw new Cancelled();
@@ -395,6 +397,7 @@ partial class Engine
             Rehearse(ci.Crc);
             WaitReboot();
             if (!Warn("Erase and rewrite now?" +
+                "\n\nEXPERIMENTAL: so far this has only been done on one real cluster." +
                 "\n\nThe backup is saved and the rehearsal passed." +
                 "\n\nThe cluster stays dark for about 2 minutes, this is normal. Do not touch the ignition, the cable or the battery." +
                 "\n\nIf the connection drops, the tool looks for the cluster and carries on by itself. If that fails, the cluster stays dead until the rewrite is finished, or until it is reprogrammed over BDM.", "Erase and rewrite")) throw new Cancelled("Cancelled, nothing was erased.");

@@ -46,7 +46,7 @@ You need Windows with .NET Framework 4.5 or later (included since Windows 8) and
 | **Full backup** | Saves the flash (128 KB) and the EEPROM (2 KB), checked by CRC. | Read only, the cluster restarts |
 | **Open a dump** | Shows the options found in a saved flash dump. No car needed. | None |
 | **Write options...** | Turns the ticked options on and the others off. Appears when you change a box. | **Writes.** Nothing is erased |
-| **Erase and rewrite...** | Cleans the options area and writes only the ticked options. Appears once options are installed. | **Erases.** See below |
+| **Erase and rewrite...** (experimental) | Cleans the options area and writes only the ticked options. Appears once options are installed. | **Erases.** See below |
 | **Finish the rewrite...** | Completes a rewrite that was interrupted. Appears only in that case. | **Erases** |
 
 Everything that writes shows a warning first. Its button stays disabled until you tick a box saying that you accept the risk.
@@ -74,6 +74,8 @@ The trip reset button drives the trip computer. A short press shows the next pag
 Consumption comes from the engine ECU over CAN. If yours does not send it, those pages show dashes.
 
 ## Erase and rewrite
+
+> **Experimental.** So far this has only been done on one real cluster, and that one already had the guard. Installing the guard with this tool has only been run on a simulated cluster. If you go first, you take a real risk.
 
 **You do not need this to install the options.** *Write options* only fills blank areas, and each change uses one of about 22 slots. Rewriting gives the slots back and removes leftovers of earlier changes.
 

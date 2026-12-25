@@ -143,7 +143,7 @@ class MainForm : Form
         Option(1, "Needle lighting", "Needles light up with the ignition, headlights off", 440);
         Option(2, "Trip computer", "Trip button: short press next page, long press reset", 488);
         btApply = HeadButton("Write options...", 0, true, "Writes the ticked options to the cluster. Nothing is erased. You are asked to confirm first.", delegate { Apply(); });
-        btRewrite = HeadButton("Erase and rewrite...", 134, false, "Erases the options area and writes it again with only the ticked options.\nRemoves leftovers of earlier changes and frees all the option slots.\nFull backup and rehearsal first. You are asked to confirm before each risky step.",
+        btRewrite = HeadButton("Erase and rewrite...", 134, false, "Experimental. Erases the options area and writes it again with only the ticked options.\nRemoves leftovers of earlier changes and frees all the option slots.\nFull backup and rehearsal first. You are asked to confirm before each risky step.",
             delegate { int o = Ticked; Run("rewrite", delegate(Engine e) { return e.Rewrite(o); }); });
         btFinish = HeadButton("Finish the rewrite...", 0, true, "A rewrite was interrupted. This finds the cluster and finishes the job.", delegate { Run("resume", delegate(Engine e) { return e.Resume(); }); });
         btFinish.Visible = File.Exists(Engine.Pending(folder));
