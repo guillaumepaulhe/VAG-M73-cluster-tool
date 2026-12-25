@@ -1,6 +1,6 @@
 # VAG M73 Cluster Tool
 
-Reads, backs up and modifies Magneti Marelli **M73** instrument clusters through the OBD port. On the Audi A4 B5 one, it adds a needle sweep, instant needle lighting and a trip computer. No desoldering, no BDM.
+Reads, backs up and modifies Magneti Marelli **M73** instrument clusters, often called **Jaeger** or **MM73** clusters, through the OBD port. On the Audi A4 B5 one, it adds a needle sweep, instant needle lighting and a trip computer on the **half FIS** display, a feature normally reserved for full FIS clusters. No desoldering, no BDM.
 
 ![Screenshot](docs/screenshot.png)
 
@@ -14,7 +14,7 @@ Reads, backs up and modifies Magneti Marelli **M73** instrument clusters through
 
 ## Is my cluster supported?
 
-The M73 was fitted to the Audi A4 B5, A3 8L, A6 C5 and TT 8N, and to the VW New Beetle. The part number is not enough to tell, since some were also made by VDO. Click **Identify**: an M73 answers with something like `8D0920900M KOMBI+WEGFAHRS. M73 D56`.
+The M73 was fitted to the Audi A4 B5, A3 8L, A6 C5 and TT 8N, and to the VW New Beetle. Sellers and repair shops often list it as *Jaeger*, a brand of the Magneti Marelli group. The part number is not enough to tell, since some were also made by VDO. Click **Identify**: an M73 answers with something like `8D0920900M KOMBI+WEGFAHRS. M73 D56`.
 
 | Cluster | Identify | Full backup | Options |
 |---|---|---|---|
@@ -59,7 +59,7 @@ Backups and logs go to the `Backups` folder next to the program.
 
 - **Needle sweep**: both needles sweep when the ignition is turned on. It stops at once if the engine runs or the car moves.
 - **Needle lighting**: the needles light up with the ignition, even with the headlights off.
-- **Trip computer**: uses the lower strip of the centre display, which is empty on manual gearbox cars. The outside temperature stays on top.
+- **Trip computer**: brings to the **half FIS** (the small centre display) what normally requires a full FIS cluster. It uses the lower strip of the display, which is empty on manual gearbox cars. The outside temperature stays on top.
 
 The trip reset button drives the trip computer. A short press shows the next page, a 1.5 second press resets the trip and the averages.
 
