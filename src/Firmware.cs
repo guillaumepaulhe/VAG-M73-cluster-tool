@@ -1,4 +1,4 @@
-// The needle sweep, the programs loaded into RAM, and the known flash states.
+// The needle sweep, the needle lighting, the programs loaded into RAM, and the known flash states.
 // Cluster 8D0920900M M73 D56, MC68HC912DG128A microcontroller (8 pages of 16 KB, page 0 seen at 8000-BFFF).
 using System;
 using System.Collections.Generic;
@@ -6,7 +6,7 @@ using System.Collections.Generic;
 static class Firmware
 {
     // ------------------------------------------------------------------ free area in page 0: AC40-ADFF
-    const int ZoneAddr = 0xAC40, ZoneLen = 0x1C0;
+    const int SlowAddr = 0xACC0, ZoneAddr = 0xAC40, ZoneLen = 0x1C0;
     const int Orig = 0xAC54;            // stock firmware function, copied into the area
     const int Count = 0x0C98;           // RAM byte the firmware never uses: position in the sweep
     const int MaxProg = 702;            // largest program ever loaded into a real cluster
@@ -41,6 +41,25 @@ static class Firmware
         return a.Done();
     }
 
+    // Needle lighting with the headlights off, from the very first frame after ignition on (the firmware waits 2.7 s).
+    // Also called once per frame; then jumps to "next": the sweep, or the stock function.
+    static byte[] Lighting(int addr, int next)
+    {
+        Asm a = new Asm(addr);
+        a.Bset(0x019E, 0x04).B(0x1D, 0x01, 0x9E, 0x02);     // lighting option FD: needles stay lit
+        a.W(0xF7, 0x0B72).Bne("out");                       // output test running: leave it alone
+        a.W(0xF6, 0x0682).B(0xC5, 0x02).Bne("out");         // headlights on: leave it alone
+        a.B(0xC5, 0x01).Bne("dial");                        // needles already lit by the firmware
+        a.W(0xF7, 0x0273).Beq("out");                       // ignition off
+        a.B(0xCA, 0x41).W(0x7B, 0x0682);                    // lamp group 0 on
+        a.W(0xFC, 0x01AA).Bne("set").W(0xCC, 824);          // brightness wanted by the firmware, or full
+        a.Def("set").W(0x7C, 0x0680);
+        a.Def("dial").Movw(0, 0x067E);                      // same group, dials: off
+        a.Def("out").W(0x06, next);
+        if ((a.Count & 1) != 0) a.B(0xFF);
+        return a.Done();
+    }
+
     // First version of the sweep, slow. Never called; kept so that every installation ends up with
     // exactly the same flash content, hence the same checksum.
     static byte[] SlowSweep()
@@ -60,6 +79,7 @@ static class Firmware
     // The whole area as it looks once installed. FF = byte left blank.
     // The firmware call (page 4, 9D80) points to AC46 (stock), then AC44 (sweep), then AC40 (disabled):
     // each step clears a single bit, and both the old and the new address are valid entry points.
+    // AC40 is no longer used: options are now turned off through the table at AC90, see Table below.
     static byte[] Zone()
     {
         byte[] z = new byte[ZoneLen];
@@ -73,7 +93,7 @@ static class Firmware
         Put(z, 0xAC80, 0x00, 0x00);                                         // first version: removed
         Put(z, 0xAC84, 0xCE, 0xAC, 0x90, 0x06, 0xAC, 0x49);                 // same dispatcher, table at AC90
         Put(z, 0xAC90, 0xAD, 0x00);
-        Put(z, 0xACC0, SlowSweep());
+        Put(z, SlowAddr, SlowSweep());
         z[0xACF7 - ZoneAddr] = 0xFD;                                        // rehearsal byte
         Put(z, 0xAD00, FastSweep());
         return z;
@@ -86,6 +106,7 @@ static class Firmware
     class Run
     {
         public int Addr; public byte[] Data;
+        public Run(int a, byte[] d) { Addr = a; Data = d; }
         public Run(int a, byte[] z, int n) { Addr = a; Data = new byte[n]; Array.Copy(z, a - ZoneAddr, Data, 0, n); }
     }
 
@@ -260,6 +281,12 @@ static class Firmware
     public enum Sweep { None, Partial, Active, Off, Slow, Unknown }
 
     public static readonly int[] OrigCrc = { 0x3D9A, 0x4EDB, 0x6322, 0xBA3B, 0x5AF9, 0x45BB, 0x44A7, 0xF7B4 };
+    // page 7 with the start-up guard: partly written, written, then active on forced restart, clock fault and power-up
+    static readonly int[] GuardCrc = { 0x9CAC, 0x1EA8, 0x03DE, 0xC003, 0xE4DB, 0xF31D, 0x6D79, 0xE7A3 };
+    public static bool Known(int page, int crc) { return crc == OrigCrc[page] || page == 7 && Array.IndexOf(GuardCrc, crc) >= 0; }
+    // 0 = no guard, 5 = written, 6 = on forced restart, GuardOn = complete, -1 = unknown
+    public const int GuardOn = 8;
+    public static int GuardLevel(int crc) { int i = Array.IndexOf(GuardCrc, crc); return crc == OrigCrc[7] ? 0 : i < 0 ? -1 : i + 1; }
     public const int Active = 7, Off = 8;
     public static readonly State[] States = {
         new State(0x3D9A, 0x5AF9, 1, Sweep.None),       // 0 stock
@@ -269,14 +296,14 @@ static class Firmware
         new State(0xBE7A, 0xE1B5, 5, Sweep.None),       // 4 first version removed
         new State(0x36DD, 0xE1B5, 6, Sweep.Partial),    // 5
         new State(0x79ED, 0xE1B5, 7, Sweep.Partial),    // 6 ready to switch
-        new State(0x79ED, 0xBB05, 8, Sweep.Active),     // 7 sweep active
-        new State(0x79ED, 0x0E65, -1, Sweep.Off),       // 8 disabled
+        new State(0x79ED, 0xBB05, -1, Sweep.Active),    // 7 sweep active; from here on, see Table
+        new State(0x79ED, 0x0E65, -1, Sweep.Off),       // 8 disabled for good by an earlier version of this tool
         new State(0x63B3, 0xE1B5, 4, Sweep.Slow) };     // 9 first version active
 
     // expected CRCs of the programs generated above; verified at startup
-    static readonly int[] ProgCrc = { 0x571A, 0xA024, 0xCD1B, 0xCA7E, 0x6329, 0xBBFC, 0xCA7E, 0x1A89, 0xF230, 0x0957, 0xE1A5 };
+    static readonly int[] ProgCrc = { 0x571A, 0xA024, 0xCD1B, 0xCA7E, 0x6329, 0xBBFC, 0xCA7E, 0x1A89, 0xF230, 0xE1A5 };
     public static byte[] Check, Dump;
-    static byte[] fast;
+    static byte[] fast, trip;
 
     public static void Init()
     {
@@ -291,11 +318,179 @@ static class Firmware
         r = new List<Run>(); r.Add(new Run(0xAD80, z, 64)); r.Add(new Run(0xADC0, z, 16)); r.Add(new Run(0xAC90, z, 2));
         r.Add(new Run(0xAC84, z, 6)); r.Add(new Run(0xAC44, z, 2)); r.Add(new Run(0xAC40, z, 2)); Set(5, BuildZone(r), true);
         Set(6, BuildWord(4, 0x9D80, 0x4600, 0xFDFF), false);            // AC46 -> AC44: sweep active
-        Set(7, BuildWord(4, 0x9D80, 0x4400, 0xFBFF), false);            // AC44 -> AC40: sweep disabled
         Set(9, BuildWord(0, 0xAC80, 0xACC0, 0x0000), false);            // removes the first version
         byte[][] all = All();
         for (int i = 0; i < all.Length; i++)
             if (ProgCrc.Length != all.Length || Crc(all[i], 0, all[i].Length) != ProgCrc[i]) throw new InvalidOperationException("internal program damaged");
+        // same check for the lighting: page CRCs read back from a real cluster
+        Table t = new Table(); t.Codes = OldCode | 1 << SweepOpt + LightOpt; t.Slot = 3; t.Cur = SweepOpt | LightOpt;
+        trip = Trip.Code(); Rescue.Init();
+        if (t.Crc0() != 0x93B9 || Crc(trip, 0, trip.Length) != Trip.Crc) throw new InvalidOperationException("internal program damaged");
+    }
+
+    // ------------------------------------------------------------------ options
+    // The dispatcher at AC84 jumps to the first non-zero address of the table at AC90. To change the options, the new
+    // address is written in the next slot (no effect yet), then the current slot is cleared: one word, and the switch is done.
+    // Nothing is ever erased, so each change uses up one slot out of 24. The last one has to stay blank.
+    public const int SweepOpt = 1, LightOpt = 2, TripOpt = 4;
+    const int TableAddr = 0xAC90, Slots = 24, OldCode = 1;
+    static readonly int[] Entry = { Orig, 0xAD00, 0xAE80, 0xAE40, Trip.Addr, Trip.Addr + 6, Trip.Addr + 12, Trip.Addr + 18 };     // indexed by options
+    const int TripChunk = 128;          // the trip computer is written in pieces of this size
+    static int TripChunks { get { return (trip.Length + TripChunk - 1) / TripChunk; } }
+
+    public class Step { public byte[] Prog; public bool Zone; public int Crc0, Crc4; }
+
+    public class Table
+    {
+        public int Slot, Cur = SweepOpt, Next = -1;     // slot in use, its options, options already written in the next slot
+        public bool Clean;                              // rewritten by this tool: the first, slow sweep is gone
+        public int Codes;                               // code present: bit 0 = first lighting version (AE00, unused), bit n = Entry[n]
+        public int TripDone;                            // pieces of the trip computer present
+        public int TripFix = Trip.Fixes.Length;         // words already corrected; less than all of them: first version
+        bool TripReady { get { return TripDone == TripChunks && TripFix == Trip.Fixes.Length; } }
+        public int Left { get { return Slots - 2 - Slot; } }    // changes still possible
+
+        // Page 0 CRC for this content. CRCs are linear: start from the known one and add the differences.
+        public int Crc0()
+        {
+            byte[] d = new byte[0x4000];
+            for (int i = 0; i < Slot; i++) Diff(d, TableAddr + 2 * i, 0, i == 0 ? Entry[SweepOpt] : 0xFFFF);
+            Diff(d, TableAddr + 2 * Slot, Entry[Cur], Slot == 0 ? Entry[SweepOpt] : 0xFFFF);
+            if (Clean) { byte[] z = Zone(); for (int a = SlowAddr; a < 0xAD00; a++) d[a - 0x8000] = (byte)(z[a - ZoneAddr] ^ 0xFF); }
+            if (Next >= 0) Diff(d, TableAddr + 2 * Slot + 2, Entry[Next], 0xFFFF);
+            for (int k = 0; k < 4; k++)
+                if ((Codes >> k & 1) != 0) { byte[] c = Code(k); for (int i = 0; i < c.Length; i++) d[(k == 0 ? 0xAE00 : Entry[k]) - 0x8000 + i] = (byte)(c[i] ^ 0xFF); }
+            for (int i = 0; i < Math.Min(TripDone * TripChunk, trip.Length); i++) d[Trip.Addr - 0x8000 + i] = (byte)(trip[i] ^ 0xFF);
+            for (int i = TripFix; i < Trip.Fixes.Length; i++) Diff(d, Trip.Fixes[i][0], Trip.Fixes[i][1], 0xFFFF);
+            return States[Active].Crc0 ^ Crc(d, 0, d.Length) ^ Crc(new byte[d.Length], 0, d.Length);
+        }
+        static void Diff(byte[] d, int addr, int now, int before) { int x = now ^ before; d[addr - 0x8000] = (byte)(x >> 8); d[addr - 0x7FFF] = (byte)x; }
+
+        // writes the new options in the next slot, along with their code if it is not there yet
+        public Step Prepare(int options)
+        {
+            List<Run> r = new List<Run>();
+            int o = options & (SweepOpt | LightOpt);
+            if (o >= LightOpt && (Codes >> o & 1) == 0) { r.Add(new Run(Entry[o], Code(o))); Codes |= 1 << o; }
+            r.Add(new Run(TableAddr + 2 * Slot + 2, new byte[] { (byte)(Entry[options] >> 8), (byte)Entry[options] }));
+            Next = options;
+            return Done(BuildZone(r), true);
+        }
+        // writes the trip computer itself, still unused at this point, or corrects its first version
+        public void PrepareTrip(List<Step> l)
+        {
+            while (TripDone < TripChunks)
+            {
+                List<Run> r = new List<Run>();
+                for (int i = TripDone * TripChunk; i < Math.Min((TripDone + 1) * TripChunk, trip.Length); i += 64)
+                {
+                    byte[] row = new byte[Math.Min(64, trip.Length - i)];
+                    Array.Copy(trip, i, row, 0, row.Length); r.Add(new Run(Trip.Addr + i, row));
+                }
+                TripDone++;
+                l.Add(Done(BuildZone(r), true));
+            }
+            while (TripFix < Trip.Fixes.Length)
+            {
+                int[] f = Trip.Fixes[TripFix++];
+                l.Add(Done(BuildWord(0, f[0], f[1], f[2]), false));
+            }
+        }
+        // the code behind an entry has to be there
+        public bool Has(int options)
+        {
+            int o = options & (SweepOpt | LightOpt);
+            return options < 0 || (o < LightOpt || (Codes >> o & 1) != 0) && (options < TripOpt || TripReady);
+        }
+        // clears the current slot: the next one takes over
+        public Step Switch()
+        {
+            byte[] p = BuildWord(0, TableAddr + 2 * Slot, Entry[Cur], 0);
+            Slot++; Cur = Next; Next = -1;
+            return Done(p, false);
+        }
+        Step Done(byte[] p, bool zone)
+        {
+            if (p.Length > MaxProg) throw new InvalidOperationException("program too large");
+            Step s = new Step(); s.Prog = p; s.Zone = zone; s.Crc0 = Crc0(); s.Crc4 = States[Active].Crc4; return s;
+        }
+    }
+    static byte[] Code(int k)
+    {
+        if (k == 0) return new byte[] { 0x1C, 0x01, 0x9E, 0x04, 0x1D, 0x01, 0x9E, 0x02, 0x1E, 0x06, 0x82, 0x02, 0x10, 0x1F, 0x06, 0x82, 0x01, 0x0B,
+            0xF7, 0x0B, 0x72, 0x26, 0x06, 0x18, 0x03, 0x00, 0x00, 0x06, 0x7E, 0x06, 0xAD, 0x00 };
+        return k < LightOpt ? new byte[0] : Lighting(Entry[k], Entry[k & SweepOpt]);
+    }
+
+    // Reads the table. z holds the flash of page 0 from "at" on. Null unless everything, CRC included, is as expected.
+    public static Table ReadTable(byte[] z, int at, int[] crc)
+    {
+        if (crc[4] != States[Active].Crc4) return null;
+        for (int i = 1; i < 8; i++) if (i != 4 && !Known(i, crc[i])) return null;
+        Table t = new Table();
+        int o = TableAddr - at;
+        while (t.Slot < Slots - 1 && z[o + 2 * t.Slot] == 0 && z[o + 2 * t.Slot + 1] == 0) t.Slot++;
+        t.Cur = Array.IndexOf(Entry, z[o + 2 * t.Slot] << 8 | z[o + 2 * t.Slot + 1]);
+        if (t.Cur < 0 || t.Slot > Slots - 2) return null;
+        int n = z[o + 2 * t.Slot + 2] << 8 | z[o + 2 * t.Slot + 3];
+        if (n != 0xFFFF && (t.Next = Array.IndexOf(Entry, n)) < 0) return null;
+        foreach (bool clean in new bool[] { false, true })
+        foreach (int k in new int[] { 0, 1, 4, 5, 8, 9, 12, 13 })
+            for (int v = 0; v < TripChunks + Trip.Fixes.Length + 1; v++)
+            {
+                t.Clean = clean; t.Codes = k; t.TripDone = Math.Min(v, TripChunks); t.TripFix = v <= TripChunks ? Trip.Fixes.Length : v - TripChunks - 1;
+                if (t.Has(t.Cur) && t.Has(t.Next) && t.Crc0() == crc[0]) return t;
+            }
+        return null;
+    }
+
+    // Pages 0 and 1 with nothing but the wanted options, made from a backup of the same cluster. Null if the stock content cannot be rebuilt.
+    public static byte[] CleanImage(byte[] flash, int options)
+    {
+        byte[] b = new byte[0x8000];
+        Array.Copy(flash, b, b.Length);
+        for (int i = ZoneAddr - 0x8000; i < Trip.Addr - 0x8000 + trip.Length; i++) b[i] = 0xFF;
+        if (Crc(b, 0, 0x4000) != OrigCrc[0] || Crc(b, 0x4000, 0x4000) != OrigCrc[1]) return null;
+        byte[] z = Zone();
+        for (int a = SlowAddr; a < 0xAD00; a++) z[a - ZoneAddr] = 0xFF;
+        Put(z, TableAddr, (byte)(Entry[options] >> 8), (byte)Entry[options]);
+        z.CopyTo(b, ZoneAddr - 0x8000);
+        int o = options & (SweepOpt | LightOpt);
+        if (o >= LightOpt) Code(o).CopyTo(b, Entry[o] - 0x8000);
+        if (options >= TripOpt) trip.CopyTo(b, Trip.Addr - 0x8000);
+        return IsImage(b) ? b : null;
+    }
+    // The same check a cluster goes through: known options, known CRCs.
+    public static bool IsImage(byte[] b)
+    {
+        if (b.Length != 0x8000) return false;
+        int[] c = (int[])OrigCrc.Clone();
+        c[0] = Crc(b, 0, 0x4000); c[1] = Crc(b, 0x4000, 0x4000); c[4] = States[Active].Crc4;
+        return ReadTable(b, 0x8000, c) != null;
+    }
+
+    // Writes needed to go from a known flash to the wanted options.
+    public static List<Step> Plan(int state, Table now, int options)
+    {
+        List<Step> l = new List<Step>();
+        if (now == null)
+        {
+            int goal = options != 0 ? Active : state == 9 ? 4 : state;
+            for (int s = state; s != goal; )
+            {
+                State a = States[s], b = States[a.Next]; Step q = new Step();
+                q.Prog = a.Prog; q.Zone = a.Zone; q.Crc0 = b.Crc0; q.Crc4 = b.Crc4; l.Add(q); s = a.Next;
+            }
+            if (options == 0) return l;
+            now = new Table();
+        }
+        if (now.Cur == options) return l;
+        if (now.Next >= 0) l.Add(now.Switch());             // finish an interrupted change first
+        if (now.Cur == options) return l;
+        if (now.Left < 1) return null;
+        if (options >= TripOpt) now.PrepareTrip(l);
+        l.Add(now.Prepare(options)); l.Add(now.Switch());
+        return l;
     }
     static void Set(int s, byte[] p, bool zone) { States[s].Prog = p; States[s].Zone = zone; }
     public static byte[][] All()
@@ -317,7 +512,7 @@ static class Firmware
     }
     public static int Find(int[] c)
     {
-        for (int i = 0; i < 8; i++) if (i != 0 && i != 4 && c[i] != OrigCrc[i]) return -1;
+        for (int i = 0; i < 8; i++) if (i != 0 && i != 4 && !Known(i, c[i])) return -1;
         for (int k = 0; k < States.Length; k++) if (c[0] == States[k].Crc0 && c[4] == States[k].Crc4) return k;
         return -1;
     }

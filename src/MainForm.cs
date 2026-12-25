@@ -14,18 +14,20 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("VAG M73 Cluster Tool")]
 [assembly: AssemblyProduct("VAG M73 Cluster Tool")]
-[assembly: AssemblyVersion("2.2.0.0")]
+[assembly: AssemblyVersion("2.5.0.0")]
 
 class MainForm : Form
 {
-    const string Name_ = "VAG M73 Cluster Tool", Version_ = "2.2", Dash = "\u2014";
-    const int W = 620, Pad = 28, H = 516, LogH = 190;
+    const string Name_ = "VAG M73 Cluster Tool", Version_ = "2.5", Dash = "\u2014";
+    const int W = 620, Pad = 28, H = 610, LogH = 190;
 
     readonly PortButton port = new PortButton();
-    readonly FlatButton btIdent, btRead, btSave, btOpen, btSweep;
-    readonly Label source, vPart, vSoft, vKm, vCoding, vFlash, sweepState, status;
+    readonly FlatButton btIdent, btRead, btSave, btOpen, btApply, btRewrite, btFinish;
+    readonly Label source, vPart, vSoft, vKm, vCoding, vFlash, status;
+    readonly OptionBox[] boxes = new OptionBox[3];      // needle sweep, needle lighting, trip computer
+    readonly Label[] states = new Label[3];
+    readonly StatusDot[] dots = new StatusDot[3];
     readonly TextLink lkEeprom;
-    readonly StatusDot dot = new StatusDot();
     readonly ThinBar bar = new ThinBar();
     readonly TextBox log = new TextBox();
     readonly ToolTip tips = new ToolTip();
@@ -59,6 +61,16 @@ class MainForm : Form
         Controls.Add(b);
         return b;
     }
+    // buttons that write, on the "Options" line; "right" is the distance from the right edge
+    FlatButton HeadButton(string t, int right, bool primary, string tip, MethodInvoker h)
+    {
+        FlatButton b = new FlatButton();
+        b.Text = t; b.Font = Theme.Regular(13.5f); b.Primary = primary;
+        int w = TextRenderer.MeasureText(t, b.Font).Width + S(24);
+        b.SetBounds(S(W - Pad - right) - w, S(354), w, S(32)); b.Click += delegate { h(); }; b.Visible = false;
+        tips.SetToolTip(b, tip); Controls.Add(b);
+        return b;
+    }
     TextLink Link(string t, int right, int y, MethodInvoker h)
     {
         TextLink l = new TextLink();
@@ -73,6 +85,16 @@ class MainForm : Form
     {
         Lab(name, Pad, y, 130, 24, Theme.Regular(13.5f), Theme.Soft);
         return Lab(Dash, Pad + 136, y, W - 2 * Pad - 136, 24, Theme.Regular(13.5f), Theme.Text);
+    }
+
+    void Option(int i, string name, string hint, int y)
+    {
+        OptionBox b = new OptionBox();
+        b.Text = name; b.Font = Theme.Regular(14); b.Hint = hint; b.HintFont = Theme.Regular(12.5f); b.Enabled = false;
+        b.SetBounds(S(Pad), S(y), S(420), S(42)); b.CheckedChanged += delegate { ShowApply(); };
+        Controls.Add(b); boxes[i] = b;
+        StatusDot d = new StatusDot(); d.SetBounds(S(W - Pad - 122), S(y + 16), S(9), S(9)); d.Visible = false; Controls.Add(d); dots[i] = d;
+        states[i] = Lab(Dash, W - Pad - 106, y + 8, 106, 24, Theme.Regular(13.5f), Theme.Soft);
     }
 
     MainForm(string com)
@@ -96,13 +118,13 @@ class MainForm : Form
         port.Font = Theme.Regular(13.5f); port.SetBounds(S(W - Pad - 104), S(29), S(104), S(30)); port.List = Ports; Controls.Add(port);
         tips.SetToolTip(port, "Serial port of the diagnostic cable");
 
-        btIdent = Tile("Identify", "Which cluster is it?", "Asks the cluster for its part number, coding and WSC.\nNothing is loaded and it does not restart. Works on any KW1281 cluster.", 0,
+        btIdent = Tile("Identify", "Read only, 5 s", "Asks the cluster for its part number, coding and WSC.\nNothing is loaded and it does not restart. Works on any KW1281 cluster.", 0,
             delegate { Run("identify", delegate(Engine e) { return e.Identify(); }); });
-        btRead = Tile("Read", "Details and options", "Shows the mileage, the state of the flash and the installed options. About 10 seconds.\nRead only. The cluster restarts at the end. Its EEPROM is saved in the Backups folder.\n8D0920900M D56 only.", 1,
+        btRead = Tile("Read options", "Read only, 10 s", "Shows the mileage, the state of the flash and the installed options. About 10 seconds.\nRead only. The cluster restarts at the end. Its EEPROM is saved in the Backups folder.\n8D0920900M D56 only.", 1,
             delegate { Run("read", delegate(Engine e) { return e.Read(); }); });
-        btSave = Tile("Back up", "Full dump, 3 min", "Saves the whole memory of the cluster to your computer:\nflash (128 KB) and EEPROM (2 KB), checked against the cluster. Read only.\nAlso works on other M73 clusters with 128 KB of flash.", 2,
+        btSave = Tile("Full backup", "Read only, 3 min", "Saves the whole memory of the cluster to your computer:\nflash (128 KB) and EEPROM (2 KB), checked against the cluster. Read only.\nAlso works on other M73 clusters with 128 KB of flash.", 2,
             delegate { Run("backup", delegate(Engine e) { return e.Backup(); }); });
-        btOpen = Tile("Open file", "View a saved dump", "Opens a 128 KB flash dump and shows the installed options.\nNo car needed. You can also drop the file on this window.", 3, delegate { Browse(false); });
+        btOpen = Tile("Open a dump", "From this PC", "Opens a 128 KB flash dump and shows the installed options.\nNo car needed. You can also drop the file on this window.", 3, delegate { Browse(false); });
 
         Line(166);
         Lab("Cluster", Pad, 178, 130, 26, Theme.Bold(15), Theme.Text);
@@ -117,18 +139,20 @@ class MainForm : Form
 
         Line(344);
         Lab("Options", Pad, 356, 130, 26, Theme.Bold(15), Theme.Text);
-        Lab("Needle sweep", Pad, 388, 260, 22, Theme.Regular(14), Theme.Text);
-        Lab("Both needles sweep when the ignition is turned on", Pad, 409, 310, 20, Theme.Regular(12.5f), Theme.Soft);
-        dot.SetBounds(S(350), S(404), S(9), S(9)); dot.Visible = false; Controls.Add(dot);
-        sweepState = Lab(Dash, 366, 396, 116, 24, Theme.Regular(13.5f), Theme.Soft);
-        btSweep = new FlatButton(); btSweep.Font = Theme.Regular(13.5f); btSweep.SetBounds(S(W - Pad - 104), S(392), S(104), S(32));
-        btSweep.Click += delegate { Sweep(); }; btSweep.Visible = false; Controls.Add(btSweep);
+        Option(0, "Needle sweep", "Both needles sweep when the ignition is turned on", 392);
+        Option(1, "Needle lighting", "Needles light up with the ignition, headlights off", 440);
+        Option(2, "Trip computer", "Trip button: short press next page, long press reset", 488);
+        btApply = HeadButton("Write options...", 0, true, "Writes the ticked options to the cluster. Nothing is erased. You are asked to confirm first.", delegate { Apply(); });
+        btRewrite = HeadButton("Erase and rewrite...", 134, false, "Erases the options area and writes it again with only the ticked options.\nRemoves leftovers of earlier changes and frees all the option slots.\nFull backup and rehearsal first. You are asked to confirm before each risky step.",
+            delegate { int o = Ticked; Run("rewrite", delegate(Engine e) { return e.Rewrite(o); }); });
+        btFinish = HeadButton("Finish the rewrite...", 0, true, "A rewrite was interrupted. This finds the cluster and finishes the job.", delegate { Run("resume", delegate(Engine e) { return e.Resume(); }); });
+        btFinish.Visible = File.Exists(Engine.Pending(folder));
 
-        Line(450);
-        status = Lab("Ignition on, engine off, VCDS closed.", Pad, 460, W - 2 * Pad - 130, 22, Theme.Regular(12.5f), Theme.Soft);
-        Link("Backups", W - Pad - 46, 460, OpenFolder);
-        Link("Log", W - Pad, 460, ToggleLog);
-        bar.SetBounds(S(Pad), S(490), S(W - 2 * Pad), S(3)); Controls.Add(bar);
+        Line(544);
+        status = Lab("Ignition on, engine off, VCDS closed.", Pad, 554, W - 2 * Pad - 130, 22, Theme.Regular(12.5f), Theme.Soft);
+        Link("Backups", W - Pad - 46, 554, OpenFolder);
+        Link("Log", W - Pad, 554, ToggleLog);
+        bar.SetBounds(S(Pad), S(584), S(W - 2 * Pad), S(3)); Controls.Add(bar);
 
         log.Multiline = true; log.ReadOnly = true; log.ScrollBars = ScrollBars.Vertical; log.BorderStyle = BorderStyle.None; log.TabStop = false;
         log.BackColor = Color.FromArgb(18, 18, 20); log.ForeColor = Color.FromArgb(190, 190, 197); log.Font = new Font("Consolas", S(12), GraphicsUnit.Pixel);
@@ -186,24 +210,35 @@ class MainForm : Form
         vFlash.Text = f;
         vFlash.ForeColor = c.Crc != null && !c.Ok && !c.Other ? Theme.Red : Theme.Text;
 
-        string t = Dash, b = null; Color k = Theme.Off;
-        if (c.Other) t = "Not available";
-        else if (c.Crc != null)
-            switch (c.Sweep)
+        for (int i = 0; i < boxes.Length; i++)
+        {
+            string t = Dash; Color k = Theme.Off; bool on = c.Options > 0 && (c.Options >> i & 1) != 0;
+            if (c.Other) t = "Not available";
+            else if (c.Crc != null)
             {
-                case Firmware.Sweep.None: t = "Not installed"; b = "Install"; break;
-                case Firmware.Sweep.Partial: t = "Incomplete"; k = Theme.Amber; b = "Finish"; break;
-                case Firmware.Sweep.Active: t = "Installed"; k = Theme.Green; b = "Disable..."; break;
-                case Firmware.Sweep.Off: t = "Disabled"; break;
-                case Firmware.Sweep.Slow: t = "Old version"; k = Theme.Amber; b = "Replace"; break;
-                default: t = "Unknown"; k = Theme.Amber; break;
+                bool half = c.Table != null && c.Table.Next >= 0 && ((c.Table.Next ^ c.Table.Cur) >> i & 1) != 0;
+                if (c.Sweep == Firmware.Sweep.Unknown) { t = "Unknown"; k = Theme.Amber; }
+                else if (half || i == 0 && c.Sweep == Firmware.Sweep.Partial) { t = "Incomplete"; k = Theme.Amber; }
+                else if (i == 0 && c.Sweep == Firmware.Sweep.Slow) { t = "Old version"; k = Theme.Amber; }
+                else if (c.Sweep == Firmware.Sweep.Off) t = "Disabled";
+                else if (on) { t = "Installed"; k = Theme.Green; }
+                else t = "Not installed";
             }
-        sweepState.Text = t; sweepState.ForeColor = c.Crc != null && !c.Other ? Theme.Text : Theme.Soft;
-        dot.ForeColor = k; dot.Visible = c.Crc != null && !c.Other; dot.Invalidate();
-        btSweep.Visible = c.Live && c.Ok && !c.Other && b != null;
-        btSweep.Primary = c.Sweep != Firmware.Sweep.Active;
-        if (b != null) btSweep.Text = b;
-        btSweep.Invalidate();
+            states[i].Text = t; states[i].ForeColor = c.Crc != null && !c.Other ? Theme.Text : Theme.Soft;
+            dots[i].ForeColor = k; dots[i].Visible = c.Crc != null && !c.Other; dots[i].Invalidate();
+            boxes[i].Checked = !c.Other && c.Crc != null && (c.Live ? c.Wanted : Math.Max(0, c.Options)) > 0 && ((c.Live ? c.Wanted : Math.Max(0, c.Options)) >> i & 1) != 0;
+        }
+        ShowApply();
+    }
+
+    bool CanApply { get { return info != null && info.Live && info.Ok && !info.Other && info.Crc != null && info.State != Firmware.Off; } }
+    int Ticked { get { return (boxes[0].Checked ? Firmware.SweepOpt : 0) | (boxes[1].Checked ? Firmware.LightOpt : 0) | (boxes[2].Checked ? Firmware.TripOpt : 0); } }
+    void ShowApply()
+    {
+        foreach (OptionBox b in boxes) b.Enabled = CanApply && !Working;
+        btApply.Visible = CanApply && Ticked != info.Options;
+        btRewrite.Visible = CanApply && Engine.CanRewrite(info);
+        btFinish.Visible = !btApply.Visible && !btRewrite.Visible && File.Exists(Engine.Pending(folder));
     }
 
     void Status(string t, Color c) { status.Text = t; status.ForeColor = c; }
@@ -259,15 +294,15 @@ class MainForm : Form
     // ------------------------------------------------------------------ work on the cluster
     bool Working { get { return worker != null && worker.IsAlive; } }
 
-    void Sweep()
+    void Apply()
     {
-        bool install = info.Sweep != Firmware.Sweep.Active;
-        Run(install ? "install" : "disable", delegate(Engine e) { return e.Apply(install); });
+        int options = Ticked;
+        Run("apply", delegate(Engine e) { return e.Apply(options); });
     }
 
     void Ui(MethodInvoker a) { try { if (IsHandleCreated && !IsDisposed) BeginInvoke(a); } catch (InvalidOperationException) { } }
     void Log(string s) { lock (report) report.AppendLine(s); Ui(delegate { log.AppendText(s + "\r\n"); }); }
-    void Busy(bool b) { foreach (Control c in new Control[] { port, btIdent, btRead, btSave, btOpen, btSweep, lkEeprom }) c.Enabled = !b; }
+    void Busy(bool b) { foreach (Control c in new Control[] { port, btIdent, btRead, btSave, btOpen, btApply, btRewrite, btFinish, lkEeprom, boxes[0], boxes[1], boxes[2] }) c.Enabled = !b; }
 
     void Run(string name, Func<Engine, ClusterInfo> job)
     {
@@ -284,7 +319,13 @@ class MainForm : Form
         e.Confirm = delegate(string t)
         {
             bool ok = false; int cut = t.IndexOf("\n\n");
-            Invoke((MethodInvoker)delegate { ok = Box.Ask(this, t.Substring(0, cut), t.Substring(cut + 2), name == "install" ? "Install" : name == "backup" ? "Back up" : "Disable"); });
+            Invoke((MethodInvoker)delegate { ok = Box.Ask(this, t.Substring(0, cut), t.Substring(cut + 2), name == "backup" ? "Back up" : "Start"); });
+            return ok;
+        };
+        e.Warn = delegate(string t, string button)
+        {
+            bool ok = false; int cut = t.IndexOf("\n\n");
+            Invoke((MethodInvoker)delegate { ok = Box.Warn(this, t.Substring(0, cut), t.Substring(cut + 2), button); });
             return ok;
         };
         engine = e;
@@ -307,7 +348,7 @@ class MainForm : Form
         }
         catch (Cancelled x) { end = x.Message; cancelled = true; }
         catch (Stop x) { end = x.Message; }
-        catch (TimeoutException) { end = "The cluster stopped answering. Wait 10 seconds and use Read to see where things stand."; }
+        catch (TimeoutException) { end = "The cluster stopped answering. Wait 10 seconds and use Read options to see where things stand."; }
         catch (UnauthorizedAccessException) { end = "Port " + com + " is already in use. Close VCDS or the other program."; }
         catch (Exception x) { end = x.GetType().Name + ": " + x.Message; }
         finally { e.Close(); }
@@ -319,7 +360,9 @@ class MainForm : Form
 
     void Finished(string name, string end, bool cancelled, ClusterInfo ci)
     {
+        worker = null;
         Busy(false);
+        ShowApply();
         if (ci != null) { info = ci; ShowInfo(); }
         bar.Set(end == null ? 100 : 0);
         if (cancelled) Status(end, Theme.Soft);
@@ -331,10 +374,10 @@ class MainForm : Form
         else if (name == "identify")
         {
             bool full = ci.Support == Support.Full;
-            Status(full ? "Supported cluster. Use Read to see its options." : CanBackUp(ci) ? "M73 cluster. Back up works, options do not yet."
+            Status(full ? "Supported cluster. Use Read options." : CanBackUp(ci) ? "M73 cluster. Full backup works, options do not yet."
                 : ci.Support == Support.None ? "Not an M73 cluster." : "M73 cluster, but this version can only be identified.", full ? Theme.Green : Theme.Amber);
         }
-        else Status(name == "backup" ? "Backup saved and verified." : name == "install" ? "Needle sweep installed and verified." : name == "disable" ? "Needle sweep disabled." : "Done.", Theme.Green);
+        else Status(name == "backup" ? "Backup saved and verified." : name == "apply" ? "Options written and verified." : name == "rewrite" || name == "resume" ? "Flash rewritten and verified." : "Done.", Theme.Green);
     }
 
     void Closing_(object o, FormClosingEventArgs a)

@@ -8,3 +8,6 @@ log_*.txt
 *.pdb
 bin/
 obj/
+
+# private work folder: tests, disassembly, simulators
+tests/

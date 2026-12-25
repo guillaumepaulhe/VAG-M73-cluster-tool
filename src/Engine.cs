@@ -13,7 +13,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 
 class Stop : Exception { public Stop(string m) : base(m) { } }
-class Cancelled : Exception { public Cancelled() : base("Cancelled, nothing was written.") { } }
+class Cancelled : Exception { public Cancelled() : this("Cancelled, nothing was written.") { } public Cancelled(string m) : base(m) { } }
 
 // What this tool may do with a cluster, decided from its identification alone.
 enum Support
@@ -73,13 +73,23 @@ class ClusterInfo
     public bool Other;                      // another M73 than the 8D0920900M D56: only the basics are shown
     public int State = -1;                  // index in Firmware.States, -1 = unknown flash
     public Firmware.Sweep Sweep = Firmware.Sweep.Unknown;
+    public Firmware.Table Table;            // which options are on; null if the sweep was never installed or is unknown
+    public int Options { get { return Table != null ? Table.Cur : Sweep == Firmware.Sweep.Active ? Firmware.SweepOpt : Sweep == Firmware.Sweep.Slow ? -1 : 0; } }   // -1 = old version
+    public int Wanted { get { return Table != null && Table.Next >= 0 ? Table.Next : Sweep == Firmware.Sweep.Partial || Sweep == Firmware.Sweep.Slow ? Firmware.SweepOpt : Options; } }
     public int[] Crc;                       // null = no flash data
     public int Km = -1, Coding = -1, Wsc = -1;
     public bool Ok { get { return ChipOk && State >= 0; } }
 
     public const int FlashSize = 131072, EepromSize = 2048;
 
-    void SetCrc(int[] c) { Crc = c; State = Firmware.Find(c); if (State >= 0) Sweep = Firmware.States[State].Sweep; }
+    // z = flash of page 0, starting at address "at"
+    void SetCrc(int[] c, byte[] z, int at)
+    {
+        Crc = c; State = Firmware.Find(c); Sweep = Firmware.Sweep.Unknown;
+        Table = Firmware.ReadTable(z, at, c);
+        if (Table != null) { State = Firmware.Active; Sweep = (Table.Cur & Firmware.SweepOpt) != 0 ? Firmware.Sweep.Active : Firmware.Sweep.None; }
+        else if (State >= 0) Sweep = Firmware.States[State].Sweep;
+    }
 
     public void SetEeprom(byte[] e)
     {
@@ -106,13 +116,13 @@ class ClusterInfo
         c.Part = Models.Name(id) ?? Clean(id.Length > 40 ? id.Substring(0, 40) : id);
         return c;
     }
-    public static ClusterInfo FromCluster(string id, int[] crc, byte[] eeprom, bool chip)
+    public static ClusterInfo FromCluster(string id, int[] crc, byte[] zone, byte[] eeprom, bool chip)
     {
         ClusterInfo c = new ClusterInfo();
         c.Live = true; c.ChipOk = chip;
-        c.SetCrc(crc); c.SetEeprom(eeprom);
+        c.SetCrc(crc, zone, 0xAC40); c.SetEeprom(eeprom);
         c.Part = Models.Name(id);
-        if (crc[7] == Firmware.OrigCrc[7]) c.Software = "V7.95 (M73)";
+        if (Firmware.Known(7, crc[7])) c.Software = "V7.95 (M73)";
         return c;
     }
     // a 128 KB (flash), 2 KB (EEPROM) or 64 KB file (memory as seen by the CPU, only the EEPROM is used)
@@ -124,7 +134,7 @@ class ClusterInfo
             if (Find(f, "KOMBI+WEGFAHRS. M73") < 0) throw new Stop("This file is 128 KB, but it is not the flash of a Magneti Marelli M73 cluster.");
             int[] c = new int[8];
             for (int i = 0; i < 8; i++) c[i] = Firmware.Crc(f, i * 0x4000, 0x4000);
-            SetCrc(c);
+            SetCrc(c, f, 0x8000);
             if (State < 0) Sweep = Firmware.Guess(f);
             SetSoftware(f);
             Other = State < 0 && Software != "V7.95 (M73)";
@@ -154,11 +164,12 @@ class ClusterInfo
     static string Clean(string s) { return string.Join(" ", s.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries)); }
 }
 
-class Engine
+partial class Engine
 {
     public Action<string> Log = delegate { };
     public Action<string, int> Progress = delegate { };   // text, percentage (-1 = unknown)
     public Func<string, bool> Confirm = delegate { return false; };
+    public Func<string, string, bool> Warn = delegate { return false; };   // before anything risky: text, button. Text = title, blank line, body
     public string Folder = ".";
     public volatile bool Writing;
 
@@ -309,7 +320,7 @@ class Engine
         string id = Connect();
         // everything but Back up runs on the 8D0920900M D56 alone
         if (only == null ? Models.Of(id) != Support.Full : Models.Name(id) != only)
-            throw new Stop((Models.Name(id) ?? "This cluster") + " is not supported here, only the 8D0920900M D56 is." + (Models.Of(id) == Support.Backup || Models.Of(id) == Support.Untested ? " You can still use Back up." : "") + "\n\nNothing was loaded.");
+            throw new Stop((Models.Name(id) ?? "This cluster") + " is not supported here, only the 8D0920900M D56 is." + (Models.Of(id) == Support.Backup || Models.Of(id) == Support.Untested ? " You can still use Full backup." : "") + "\n\nNothing was loaded.");
         TxBlock(0x6C);
         Thread.Sleep(200);
         port.DiscardInBuffer();
@@ -336,7 +347,7 @@ class Engine
         int sum = 0;
         for (int i = 0; i < n - 2; i++) sum = (sum + r[i]) & 0xFFFF;
         if (sum != (r[n - 2] << 8 | r[n - 1]) || Encoding.ASCII.GetString(r, 0, 4) != magic)
-            throw new Stop("The answer was damaged in transit. Wait 10 seconds and use Read again to see where things stand.");
+            throw new Stop("The answer was damaged in transit. Wait 10 seconds and use Read options again to see where things stand.");
         return r;
     }
 
@@ -371,11 +382,11 @@ class Engine
         int[] c = new int[8];
         for (int i = 0; i < 8; i++) c[i] = U16(r, 25 + 2 * i);
         byte[] ee = Sub(r, 297, 2048);
-        ClusterInfo ci = ClusterInfo.FromCluster(id, c, ee, U16(r, 11) == 0x8C);
+        ClusterInfo ci = ClusterInfo.FromCluster(id, c, Sub(r, 41, 128), ee, U16(r, 11) == 0x8C);
         ci.Source = "Read on " + port.PortName + " at " + DateTime.Now.ToString("HH:mm");
         LogCrc(c);
         if (!ci.ChipOk) L("[FAILED] unexpected chip");
-        L(ci.State >= 0 ? "Known flash, state " + ci.State + " (" + ci.Sweep + ")" : "[FAILED] unknown flash: writing is not possible");
+        L(ci.State >= 0 ? "Known flash, state " + ci.State + (ci.Table != null ? ", options " + ci.Table.Cur + ", slot " + ci.Table.Slot : "") + " (" + ci.Sweep + ")" : "[FAILED] unknown flash: writing is not possible");
         Save(FileName("eeprom", ci.Part, stamp), ee);
         return ci;
     }
@@ -419,6 +430,13 @@ class Engine
         WaitReboot();
         if (only == null) ci = Check(stamp); else ReadOther(ci, only, stamp);
         WaitReboot();
+        ReadFlash(ci, only, stamp);
+        return ci;
+    }
+
+    // The whole flash, checked against the CRCs in ci and saved.
+    byte[] ReadFlash(ClusterInfo ci, string only, string stamp)
+    {
         Launch(Firmware.Dump, "Reading the whole flash (about 2 min 20)...", only);
         byte[] f = Sub(Report(4 + ClusterInfo.FlashSize + 2, "A4D1", "Backing up the flash"), 4, ClusterInfo.FlashSize);
         for (int i = 0; i < 8; i++)
@@ -426,7 +444,7 @@ class Engine
         Save(FileName("flash", ci.Part, stamp), f);
         ci.SetSoftware(f);
         L("Software: " + ci.Software);
-        return ci;
+        return f;
     }
 
     // Same read-only program as Check, but the EEPROM layout is not known: it is saved, not interpreted.
@@ -454,12 +472,11 @@ class Engine
         if (!Has(st, 0x40)) L("Nothing was written.");
     }
 
-    // one flash write: goes from state s to the next one
-    int FlashStep(int s, int num, int total)
+    // one flash write, read back and compared with the expected CRCs
+    void FlashStep(Firmware.Step q, int num, int total)
     {
-        byte[] prog = Firmware.States[s].Prog;
-        int next = Firmware.States[s].Next;
-        bool zone = Firmware.States[s].Zone;
+        byte[] prog = q.Prog;
+        bool zone = q.Zone;
         int n = zone ? 448 : 64;
         string what = "Writing " + num + "/" + total + ", do not switch anything off";
         Progress(what, -1);
@@ -472,37 +489,54 @@ class Engine
         int[] c = new int[8];
         for (int i = 0; i < 8; i++) c[i] = U16(r, 7 + 2 * i);
         LogCrc(c);
-        if (st != 0x40 || Firmware.Find(c) != next)
+        bool ok = st == 0x40 && c[0] == q.Crc0 && c[4] == q.Crc4;
+        for (int i = 1; i < 8; i++) if (i != 4 && !Firmware.Known(i, c[i])) ok = false;
+        if (!ok)
             throw new Stop("Write " + num + " did not give the expected result. Do not write anything else, and keep the log file.");
         L("Write verified.");
-        return next;
     }
 
-    // installs (true) or disables (false) the sweep
-    public ClusterInfo Apply(bool install)
+    static string Names(int o)
+    {
+        List<string> n = new List<string>();
+        if ((o & Firmware.SweepOpt) != 0) n.Add("needle sweep");
+        if ((o & Firmware.LightOpt) != 0) n.Add("needle lighting");
+        if ((o & Firmware.TripOpt) != 0) n.Add("trip computer");
+        return n.Count == 0 ? "none" : string.Join(", ", n.ToArray());
+    }
+
+    // turns the options on or off
+    public ClusterInfo Apply(int options)
     {
         ClusterInfo ci = Check(Stamp());
         if (!ci.Ok) throw new Stop("Unknown flash or chip. Nothing was written.");
-        int goal = install ? Firmware.Active : Firmware.Off;
-        if (ci.State == goal) { L("Already in place, nothing to write."); return ci; }
-        if (install && ci.State == Firmware.Off) throw new Stop("The needle sweep was permanently disabled on this cluster. Nothing was written.");
-        if (!install && ci.State != Firmware.Active) throw new Stop("The needle sweep is not active on this cluster. Nothing was written.");
+        if (ci.Options == options) { L("Already in place, nothing to write."); return ci; }
+        if (ci.State == Firmware.Off) throw new Stop("An earlier version of this tool disabled the options for good on this cluster. Nothing was written.");
+        int left = ci.Table != null ? ci.Table.Left : -1;
+        List<Firmware.Step> plan = Firmware.Plan(ci.State, ci.Table, options);
+        if (plan == null) throw new Stop("The options of this cluster were changed too many times: there is no room left. Nothing was written.");
+        if (plan.Count == 0) { L("Already in place, nothing to write."); return ci; }
 
-        int total = 0;
-        for (int s = ci.State; s != goal; s = Firmware.States[s].Next) if (++total > 9) throw new Stop("Impossible sequence.");
-        if (!Confirm((install ? "Install the needle sweep?" : "Disable the needle sweep? This tool cannot turn it back on.") +
+        int total = plan.Count;
+        bool saved = Directory.Exists(Folder) && Directory.GetFiles(Folder, "flash_*.bin").Length > 0;
+        if (!Warn("Write these options to the cluster?" +
+            "\n\nOn after this: " + Names(options) + "." + (left >= 0 && left < 6 ? "\nOnly " + left + (left == 1 ? " change" : " changes") + " left on this cluster." : "") +
             "\n\n" + total + (total > 1 ? " writes" : " write") + ", about " + (total * 14 + 15) + " seconds. The cluster restarts after each one, this is normal." +
-            "\n\nEngine off, ignition on, laptop on mains power. Do not switch anything off until it is done."))
+            "\n\nThis modifies the firmware. If a write fails, the cluster may need to be reprogrammed over BDM. Nothing is erased." +
+            (saved ? "" : "\n\nNo full backup was found in the Backups folder. Cancel and use Full backup first.") +
+            "\n\nEngine off, ignition on, laptop on mains power. Do not switch anything off until it is done.", "Write options"))
             throw new Cancelled();
 
+        L("Options wanted: " + Names(options));
         Writing = true;
-        try { for (int s = ci.State, n = 1; s != goal; n++) { WaitReboot(); s = FlashStep(s, n, total); } }
+        try { for (int i = 0; i < total; i++) { WaitReboot(); FlashStep(plan[i], i + 1, total); } }
         finally { Writing = false; }
 
         WaitReboot();
         L("Final check...");
         ClusterInfo fin = Check(Stamp());
-        if (!fin.Ok || fin.State != goal) throw new Stop("The final check does not match. Do not write anything else, and keep the log file.");
+        if (!fin.Ok || fin.Options != options || fin.Crc[0] != plan[total - 1].Crc0 || fin.Crc[4] != plan[total - 1].Crc4)
+            throw new Stop("The final check does not match. Do not write anything else, and keep the log file.");
         L("Final check: all good.");
         return fin;
     }

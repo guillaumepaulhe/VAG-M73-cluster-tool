@@ -1,4 +1,4 @@
-// Hand-drawn dark controls: buttons, links, progress line, status dot, port menu and message box.
+// Hand-drawn dark controls: buttons, check boxes, links, progress line, status dot, port menu and message box.
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -81,6 +81,41 @@ class FlatButton : Button
             TextRenderer.DrawText(g, Text, Font, new Rectangle(x, Theme.S(8), Width - x - Theme.S(6), Theme.S(20)), text, f);
             TextRenderer.DrawText(g, Hint, HintFont, new Rectangle(x, Theme.S(28), Width - x - Theme.S(6), Theme.S(18)), hint, f);
         }
+    }
+}
+
+// Check box with a title and a line saying what the option does.
+class OptionBox : CheckBox
+{
+    bool hover;
+    public string Hint;
+    public Font HintFont;
+    public OptionBox()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        Cursor = Cursors.Hand; BackColor = Theme.Back; AutoSize = false;
+    }
+    protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.Clear(Theme.Back); g.SmoothingMode = SmoothingMode.AntiAlias;
+        int d = Theme.S(18);
+        Color fill = Checked ? Enabled ? Theme.Accent : Theme.Off : Theme.Raised, edge = Checked ? fill : Enabled ? Theme.Off : Theme.Line;
+        if (hover && Enabled) { if (Checked) fill = edge = Theme.Mix(fill, Color.White, 0.10f); else edge = Theme.Soft; }
+        if (Focused && ShowFocusCues) edge = Theme.Text;
+        using (GraphicsPath p = Theme.Round(new RectangleF(0.5f, Theme.S(3) + 0.5f, d - 1, d - 1), Theme.S(6)))
+        using (SolidBrush b = new SolidBrush(fill))
+        using (Pen pen = new Pen(edge)) { g.FillPath(b, p); g.DrawPath(pen, p); }
+        if (Checked)
+            using (Pen pen = new Pen(Enabled ? Color.White : Theme.Back, 2f * Theme.Scale))
+                g.DrawLines(pen, new PointF[] { new PointF(d * 0.25f, Theme.S(3) + d * 0.52f), new PointF(d * 0.43f, Theme.S(3) + d * 0.70f), new PointF(d * 0.76f, Theme.S(3) + d * 0.31f) });
+        const TextFormatFlags f = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis;
+        int x = d + Theme.S(12);
+        TextRenderer.DrawText(g, Text, Font, new Rectangle(x, 0, Width - x, Theme.S(22)), Theme.Text, f);
+        TextRenderer.DrawText(g, Hint, HintFont, new Rectangle(x, Theme.S(21), Width - x, Theme.S(20)), Theme.Soft, f);
     }
 }
 
@@ -203,13 +238,19 @@ class PictureLogo : Control
 }
 
 // Message box in the same style as the main window. Cancel has the focus when there is a choice.
+// A warning has a box to tick before its button works.
 class Box : Form
 {
-    Box(string title, string body, string ok, bool cancel)
+    Box(string title, string body, string ok, bool cancel, bool warning)
     {
         Text = "VAG M73 Cluster Tool"; AutoScaleMode = AutoScaleMode.None; BackColor = Theme.Back; ForeColor = Theme.Text;
         FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = MinimizeBox = ShowInTaskbar = false; ShowIcon = false; StartPosition = FormStartPosition.CenterParent;
         int pad = Theme.S(24), w = Theme.S(440), y = pad;
+        if (warning)
+        {
+            Label a = new Label(); a.Text = "WARNING"; a.Font = Theme.Bold(12); a.ForeColor = Theme.Amber; a.SetBounds(pad, y, w - 2 * pad, Theme.S(20));
+            Controls.Add(a); y += Theme.S(24);
+        }
         foreach (string t in new string[] { title, body })
         {
             if (string.IsNullOrEmpty(t)) continue;
@@ -220,11 +261,18 @@ class Box : Form
             Controls.Add(l);
             y += h + Theme.S(8);
         }
+        OptionBox agree = null;
+        if (warning)
+        {
+            agree = new OptionBox(); agree.Text = "I have read this and accept the risk"; agree.Hint = ""; agree.Font = agree.HintFont = Theme.Regular(13.5f);
+            agree.SetBounds(pad, y + Theme.S(4), w - 2 * pad, Theme.S(26)); Controls.Add(agree); y += Theme.S(34);
+        }
         y += Theme.S(12);
         FlatButton b = Add(ok, DialogResult.OK, w - pad, y, true);
         AcceptButton = b; ActiveControl = b;
         if (cancel) { FlatButton c = Add("Cancel", DialogResult.Cancel, b.Left - Theme.S(10), y, false); CancelButton = c; AcceptButton = null; ActiveControl = c; }
         else CancelButton = b;
+        if (warning) { b.Enabled = false; agree.CheckedChanged += delegate { b.Enabled = agree.Checked; }; }
         ClientSize = new Size(w, y + Theme.S(32) + pad);
     }
     FlatButton Add(string t, DialogResult r, int right, int y, bool primary)
@@ -238,6 +286,7 @@ class Box : Form
     }
     protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Theme.DarkTitle(this); }
 
-    public static void Info(IWin32Window owner, string title, string body) { using (Box b = new Box(title, body, "OK", false)) b.ShowDialog(owner); }
-    public static bool Ask(IWin32Window owner, string title, string body, string ok) { using (Box b = new Box(title, body, ok, true)) return b.ShowDialog(owner) == DialogResult.OK; }
+    public static void Info(IWin32Window owner, string title, string body) { using (Box b = new Box(title, body, "OK", false, false)) b.ShowDialog(owner); }
+    public static bool Ask(IWin32Window owner, string title, string body, string ok) { using (Box b = new Box(title, body, ok, true, false)) return b.ShowDialog(owner) == DialogResult.OK; }
+    public static bool Warn(IWin32Window owner, string title, string body, string ok) { using (Box b = new Box(title, body, ok, true, true)) return b.ShowDialog(owner) == DialogResult.OK; }
 }
